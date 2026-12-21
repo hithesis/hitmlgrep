@@ -1,0 +1,157 @@
+% !TeX program = xelatex
+% 编译：latexmk main.tex。使用手册见 hitmlgrep.pdf。
+\documentclass{hitmlgrep}
+\usepackage{tabularx,tabularray,placeins}
+\graphicspath{{figures/}}
+
+\hitsetup{info={
+  experiment  = 一,
+  title       = 多项式拟合正弦函数实验,
+  affiliation = 计算机科学与技术学院,
+  speciality  = 计算机科学与技术,
+  student-id  = 26X000000,
+  author      = 张三,
+  teacher     = 李四,
+  date        = 2026年春季
+}}
+
+\addbibresource{references.bib}
+
+\begin{document}
+\maketitle
+% \tableofcontents
+
+\section{实验内容}
+用多项式拟合带噪正弦数据，比较多项式阶数、L2 正则项和样本数对泛化误差的影响\cite{bishop2006,hastie2009}。
+
+\section{实验环境}\label{sec:environment}
+使用 Python 3 标准库生成数据并实现批量梯度下降\cite{nocedal2006}，随机种子固定为 42。
+
+\section{实验结果及分析}
+\subsection{实验设置}
+在 $[-1{,}1]$ 上等距采样，给 $\sin(\uppi x)$ 加入标准差为 0.15 的零均值高斯噪声。用勒让德基函数拟合 $f_{\symbf{w}}(x)=\sum_{j=0}^{d}w_jP_j(x)$，损失函数为
+\[
+  L(\symbf{w}) = \frac{1}{2n}\sum_{i=1}^{n} (f_{\symbf{w}}(x_i)-y_i)^2
+         + \frac{\lambda}{2}\sum_{j=1}^{d} w_j^2 .
+\]
+常数项不受惩罚。系数从零开始，用步长 0.1 迭代 20000 次。
+
+\subsubsection{评价指标}\label{sec:metrics}
+训练 RMSE 以带噪观测值为基准，测试 RMSE 用 200 个等宽子区间中点的无噪真值计算。
+
+\begin{table}[htbp]
+  \centering
+  \caption{不同训练样本数、阶数和正则系数的拟合误差}\label{tab:results}
+  \begin{tabularx}{\linewidth}{*{5}{X}}
+    \toprule
+    样本数 $n$ & 阶数 $d$ & $\lambda$ & 训练 RMSE & 测试 RMSE \\
+    \midrule
+    10 & 1 & 0    & 0.495 & 0.473 \\
+    10 & 3 & 0    & 0.096 & 0.092 \\
+    10 & 9 & 0    & 0.000 & 0.238 \\
+    10 & 9 & 0.01 & 0.040 & 0.136 \\
+    40 & 9 & 0    & 0.111 & 0.059 \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+\subsection{结果分析}
+表\ref{tab:results}显示：10 个样本时，一阶模型欠拟合；九阶模型虽几乎插值训练数据，测试误差却高于三阶模型。给九阶模型加入正则项或将训练样本增至 40 个，测试 RMSE 分别降至 0.136 和 0.059。
+
+关键代码为 L2 惩罚梯度和参数更新：
+
+\begin{tcblisting}{hitmlgrep code,listing options={style=hitmlgrep,language=Python,morendkeywords={len,range,zip}}}
+for j in range(1, len(w)):
+    # 常数项不参与正则化。
+    grad[j] += penalty * w[j]
+w = [value - 0.1 * g for value, g in zip(w, grad)]
+\end{tcblisting}
+
+\subsection{训练样本记录}
+表\ref{tab:samples}摘录 40 个训练样本中的前 32 个，图\ref{fig:samples}展示完整数据。
+
+\begin{longtblr}[
+  caption={40 样本组的带噪观测值（节选）},
+  label={tab:samples},
+]{width=\linewidth,colspec={XXX}}
+  \toprule
+  序号 & 采样位置 $x_i$ & 观测值 $y_i$ \\
+  \midrule
+   1 & -1.000 & -0.022 \\
+   2 & -0.949 & -0.186 \\
+   3 & -0.897 & -0.333 \\
+   4 & -0.846 & -0.359 \\
+   5 & -0.795 & -0.620 \\
+   6 & -0.744 & -0.946 \\
+   7 & -0.692 & -0.773 \\
+   8 & -0.641 & -0.944 \\
+   9 & -0.590 & -0.993 \\
+  10 & -0.538 & -0.975 \\
+  11 & -0.487 & -0.964 \\
+  12 & -0.436 & -0.805 \\
+  13 & -0.385 & -0.837 \\
+  14 & -0.333 & -0.849 \\
+  15 & -0.282 & -0.885 \\
+  16 & -0.231 & -0.815 \\
+  17 & -0.179 & -0.498 \\
+  18 & -0.128 & -0.195 \\
+  19 & -0.077 & -0.233 \\
+  20 & -0.026 & -0.096 \\
+  21 &  0.026 &  0.160 \\
+  22 &  0.077 &  0.021 \\
+  23 &  0.128 &  0.345 \\
+  24 &  0.179 &  0.608 \\
+  25 &  0.231 &  0.794 \\
+  26 &  0.282 &  0.739 \\
+  27 &  0.333 &  0.923 \\
+  28 &  0.385 &  0.972 \\
+  29 &  0.436 &  1.097 \\
+  30 &  0.487 &  0.832 \\
+  31 &  0.538 &  1.078 \\
+  32 &  0.590 &  0.733 \\
+  \bottomrule
+\end{longtblr}
+
+\begin{figure}[!htbp]
+  \centering
+  \includegraphics[width=.50\linewidth]{experiment-samples.pdf}
+  \caption{40 个带噪训练样本与正弦真值}
+  \label{fig:samples}
+\end{figure}
+\FloatBarrier
+
+\subsection{拟合曲线对比}
+图\ref{fig:fits}中，虚线、散点和实线依次表示真值、样本与拟合曲线。对比\subref{fig:overfit}和\subref{fig:regularized}，正则化减弱了九阶曲线的振荡。
+
+\begin{figure}[!htbp]
+  \centering
+  \nointerlineskip\hbox to\linewidth{%
+    \begin{subfigure}[t]{.44\linewidth}
+      \hbox{\includegraphics[width=\linewidth]{experiment-linear.pdf}}
+      \caption{$n=10$，$d=1$}\label{fig:linear}
+    \end{subfigure}\hfill
+    \begin{subfigure}[t]{.44\linewidth}
+      \hbox{\includegraphics[width=\linewidth]{experiment-overfit.pdf}}
+      \caption{$n=10$，$d=9$，$\lambda=0$}\label{fig:overfit}
+    \end{subfigure}}
+  \smallskip
+  \nointerlineskip\hbox to\linewidth{%
+    \begin{subfigure}[t]{.44\linewidth}
+      \hbox{\includegraphics[width=\linewidth]{experiment-regularized.pdf}}
+      \caption{$n=10$，$d=9$，$\lambda=0.01$}\label{fig:regularized}
+    \end{subfigure}\hfill
+    \begin{subfigure}[t]{.44\linewidth}
+      \hbox{\includegraphics[width=\linewidth]{experiment-dense.pdf}}
+      \caption{$n=40$，$d=9$，$\lambda=0$}\label{fig:dense}
+    \end{subfigure}}
+  \caption{不同阶数、正则系数和样本数下的拟合曲线}
+  \label{fig:fits}
+\end{figure}
+\FloatBarrier
+
+\section{结论}
+九阶模型的训练误差接近零时仍可能过拟合；加入正则项或增加样本均降低了测试误差。
+
+\printbibliography
+
+\end{document}

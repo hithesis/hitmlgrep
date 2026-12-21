@@ -1,0 +1,18 @@
+{
+  "latex-workshop.latex.recipes": [
+    { "name": "latexmk (XeLaTeX)", "tools": ["latexmk-xelatex"] },
+    { "name": "latexmk (LuaLaTeX)", "tools": ["latexmk-lualatex"] }
+  ],
+  "latex-workshop.latex.tools": [
+    {
+      "name": "latexmk-xelatex",
+      "command": "latexmk",
+      "args": ["-cd", "-xelatex", "%DOC%"]
+    },
+    {
+      "name": "latexmk-lualatex",
+      "command": "latexmk",
+      "args": ["-cd", "-lualatex", "%DOC%"]
+    }
+  ]
+}
