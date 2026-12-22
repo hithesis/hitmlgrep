@@ -610,8 +610,20 @@ function M.script(id, kind, base)
   return string.format("%.4f,%.4f", size, sup and offset or -offset)
 end
 
+-- Tests: w-rPr/font-metrics/registered-alias
+-- A registered selector may have an arbitrary document-local name.
+-- lookup_font_file can rebuild the system index on a miss. Probe the
+-- existing index first, leaving file precedence to the normal resolver.
+local function file_candidate(names, name, registered)
+  if not registered or not names.lookup_fullpath or name:find('[/\\.]') or lfs.isfile(name) then return true end
+  for _, ext in ipairs({'otf','ttf','ttc','otc'}) do
+    local ok, path = pcall(names.lookup_fullpath, name, ext)
+    if not ok or path and path ~= '' then return true end
+  end
+  return false
+end
 -- comma-separated: spaces set by token.set_macro are not TeX spaces
-function M.live(name)
+function M.live(name, registered)
   local key, pick = M.key(name), nil
   local function choose(path, exact)
     if not path or not lfs.isfile(path) then return end
@@ -636,7 +648,7 @@ function M.live(name)
   end
   if not pick then
     local names = fonts and fonts.names
-    if names and names.lookup_font_file then
+    if names and names.lookup_font_file and file_candidate(names, name, registered) then
       local okp, path = pcall(names.lookup_font_file,name)
       if okp then choose(path,false) end
     end
@@ -3656,9 +3668,10 @@ local function auto_at(P, size, after_cjk, font, run_spacing)
   end
   -- Without a grid and with balance off, CJK before Latin gets a quarter of the size, and Latin before CJK
   -- half the Latin font's average width rounded at 600 dpi.
-  -- For unbalanced grid cells Word uses the Latin average before Han,
+  -- On an unbalanced grid Word uses the Latin average before Han too,
   -- with a quarter of the grid increment on top of normal tracking.
-  local cell_gap=P.grid and P.table_cell and P.compat==15 and after_cjk==false and font and not P.balance
+  -- Word thresholds: test/engines/logs/mixed-line-budget-*.lvt
+  local cell_gap=P.grid and after_cjk==false and font and not P.balance
   if (P.nogrid or cell_gap) and not P.balance then
     size=size+(P.spacing or 0)
     if after_cjk then return size / 4 end
@@ -3669,7 +3682,7 @@ local function auto_at(P, size, after_cjk, font, run_spacing)
     return base + (cell_gap and P.char_grid_extra/4 or 0)
   end
   if P.grid and not P.balance then
-    local extra=(P.char_grid_extra or 0)/5
+    local extra=(P.char_grid_extra or 0)/4
     return devround(size/4+(after_cjk and extra or 0))
   end
   local ex = P.excess
@@ -3678,20 +3691,14 @@ local function auto_at(P, size, after_cjk, font, run_spacing)
     -- takes a quarter of that effective cell, independently of inheritance.
     return (size+ex+delta)/4
   end
-  if P.compat == 15 or P.balanced_fit then
-    -- Balanced grid: take the quarter after quantizing the cell. Replace
-    -- only the preceding glyph's tracking contribution (grid_audit.py).
-    if P.grid and P.balance and not P.table_cell and ex>=0 and ex==P.char_grid_extra and delta==0 then
-      local gap=math.ceil((size+ex)/DEVU)*DEVU/4
-      local adjustment=after_cjk and devround(ex)-ex or math.ceil(ex/(2*DEVU))*DEVU-devround(ex/2)
-      return gap+adjustment
-    end
+  -- Balanced grid: take the quarter after quantizing the cell. Replace
+  -- only the preceding glyph's tracking contribution (grid_audit.py).
+  if P.grid and ex>=0 and ex==P.char_grid_extra and delta==0 then
+    local gap=math.ceil((size+ex)/DEVU)*DEVU/4
+    local adjustment=after_cjk and devround(ex)-ex or math.ceil(ex/(2*DEVU))*DEVU-devround(ex/2)
+    return gap+adjustment
   end
-  if P.compat == 15 then
-    local gap=size / 4 + math.min(math.max(ex / 5, (ex - 0.26 * P.bp) * 0.46), 0.2 * P.bp)
-    return P.grid and devround(gap) or gap
-  end
-  local gap=size / 4 + ex / 5
+  local gap=(size+ex)/4
   return P.grid and devround(gap) or gap
 end
 M.auto_at = auto_at
@@ -3751,14 +3758,16 @@ local mixed_space_limit = 1.85
 local function compressible_space(items, k, pure_latin)
   local t = items[k]
   if t.kind ~= 4 or t.user or t.rigid then return 0 end
+  -- Word thresholds: test/engines/logs/mixed-line-budget-*.lvt
   local prev, following = items[k-1], items[k+1]
   if (prev and prev.kind == 4) or (following and following.kind == 4) then return 0 end
-  if prev and (prev.kind == 1 or prev.kind == 2) and not prev.symbol then return t.nw end
-  return pure_latin and t.legacy_give or t.nw * 0.25
+  return t.mixed_give or pure_latin and t.legacy_give or t.nw * 0.25
 end
 local function natural(items, P)
   local n = #items
   P.legacy_spaces=P.compat~=15 and P.justify and not P.balance and P.cjk_compress and P.cjk_compress_given
+  -- Word thresholds: test/engines/logs/mixed-line-budget-*.lvt
+  P.legacy_mixed=P.compat~=15 and P.justify and P.cjk_compress and P.cjk_compress_given
   if P.legacy_spaces then
     for k=1,n do
       if items[k].kind<=2 or items[k].user or items[k].boundary then P.legacy_spaces=false; break end
@@ -3828,7 +3837,6 @@ local function natural(items, P)
       it.nw = paired and it.full / 2 or it.full
       it.spot = P.cjk_compress ~= false and (not paired) and not (prev and (prev.kind == 1 or prev.kind == 2) and not prev.paired and not prev.symbol)
     elseif it.kind == 3 then
-      it.terminal_grid_drop = nil
       if it.rigid then it.nw = it.w
       elseif latinish[it.c] and it.w >= it.size * 0.9 then it.nw = it.w + P.excess
       else
@@ -3844,12 +3852,6 @@ local function natural(items, P)
       end
       if prev and prev.kind == 0 and not prev.symbol and cjk_spaced(P, prev.c) and is_alnum(it.head) and auto_ok(P, it.head)
         and not raised(prev) and not raised(it) then gap = auto_at(P, prev.size, true, nil, prev.run_spacing) end
-      -- Cell text keeps its Latin increment, as in the width measurement.
-      if P.grid and not (P.table_cell and P.compat==15) and not P.balance and it.glyphs and nx and nx.kind==0 and not nx.symbol
-        and is_alnum(it.tail) and auto_ok(P,it.tail) and not raised(it) and not raised(nx) then
-        it.terminal_grid_drop=P.grid_extra or 0
-        it.nw=it.nw-it.terminal_grid_drop
-      end
       it.spot = false
     else
       if it.user or it.boundary then
@@ -3909,9 +3911,12 @@ local function natural(items, P)
           it.nw = width + (P.grid_words and P.latin_add or P.space_add) + sk; it.rigid = false
           -- Legacy justified spaces keep half the OS/2 average advance plus
           -- a quarter grid increment. Use the same limit for fit and drawing.
-          if P.legacy_spaces and it.sfont and docxlike.metrics then
+          if P.legacy_mixed and P.balance then it.mixed_give=(P.char_grid_extra or 0)/4 end
+          if (P.legacy_spaces or P.legacy_mixed and not P.balance) and it.sfont and docxlike.metrics then
             local avg=docxlike.metrics.avg_width(it.sfont)
-            if avg then
+            if avg and not P.legacy_spaces then
+              it.mixed_give=math.max(0,it.nw-avg*fsize(it.sfont)/2-(P.char_grid_extra or 0)/4)
+            elseif avg then
               local inc=P.char_grid_extra or 0
               it.nw=width+P.latin_add+sk
               it.legacy_give=math.max(0,it.nw-avg*fsize(it.sfont)/2-inc/4)
@@ -3969,7 +3974,7 @@ local function split_parts(it, cuts, P, out)
       part.drawing_edge = nil -- only the final slice touches the drawing
       part.last, part.tail, part.tail_w = part.core, part.core.char, part.core.width
       part.tail_hang = latin_hang(part.tail) and part.tail_w or 0
-      part.terminal_grid_drop, part.hyphen_disc, part.hyphen_delta = nil, nil, nil
+      part.hyphen_disc, part.hyphen_delta = nil, nil
       if cut.kind then
         part.soft, part.break_cost, part.break_kind = true, cut.cost, cut.kind
       else
@@ -4011,7 +4016,6 @@ local function split_parts(it, cuts, P, out)
     if part.hangul_gaps then
       for _, gap in pairs(part.hangul_gaps) do part.nw = part.nw + gap end
     end
-    if part.terminal_grid_drop then part.nw = part.nw - part.terminal_grid_drop end
   end
 end
 
@@ -4662,8 +4666,10 @@ local function decide(items, P, shape, indent)
     local k_all = spots(first, m)
     local gap_credit = auto / 2 * gaps
     local chain
-    -- without a grid, mode 11 does not count the CJK-Latin spaces in the chain (test/nogrid:
-    if compat == 11 then chain = hang + half * k_all + (P.nogrid and 0 or gap_credit)
+    -- Without a grid, mode 11 does not count the CJK-Latin gaps when the closing mark follows a Latin run or
+    -- a symbol. After a CJK character it behaves as mode 14.
+    if compat == 11 and not (P.legacy_mixed and tc.kind == 0 and not tc.symbol) then
+      chain = hang + half * k_all + (P.nogrid and 0 or gap_credit)
     else chain = half * k_all + math.max(p, hang) + gap_credit end
     if opener and latin and tc.gn == 1 and m == core + 1 and j > 1 and items[j - 1].kind == 1 and items[j - 1].paired then
       chain = math.min(chain, hang + half * math.min(k_all, 2) + ((k_all >= 3) and 2.9 * bp or 0))
@@ -4840,15 +4846,16 @@ local function decide(items, P, shape, indent)
     return math.min(b2 + per, math.max(cap, b2)) - b2 + far
   end
 
-  -- Mode 15, no grid, justified line with CJK text: the largest overflow with which Word still takes a unit
-  --. give: what the line can be narrowed by: a quarter of each typed space,
-  -- half of each CJK-Latin gap, half of each compressible mark, and the closing mark at the end of the unit.
-  -- Narrowing the line may take at most half the share that widening it without the unit would take;
-  -- a CJK character counts as 1/128 em there. Returns nil where this is not the rule.
+  -- Word thresholds: test/engines/logs/mixed-line-budget-2013.lvt mixed-line-budget-balance-2013.lvt mixed-line-budget-cell-2013.lvt
+  -- Mode 15, justified line with CJK text: the largest overflow with which Word still takes a unit.
+  -- give is what the line can be narrowed by: a quarter of each typed space, half of each CJK-Latin gap, half of
+  -- each compressible mark, and the closing mark at the end of the unit. Narrowing the line may take at most half
+  -- the share that widening it without the unit would take; each place between two CJK characters widens by 1/128
+  -- of a cell there, and a balanced space next to one counts as CJK. Returns nil where this is not the rule.
   local function mixed_budget(first, j0, j, core, m)
-    if compat ~= 15 or not P.nogrid or not P.justify or not P.compress or P.toc or j0 ~= j
+    if compat ~= 15 or not P.justify or not P.compress or P.toc or j0 ~= j
         or items[m].code or not has_cjk(first, m) then return nil end
-    local give, widen, cjk = 0, 0, -1
+    local give, widen, pairs = 0, 0, 0
     local start = text_start(first)
     local unit = j
     while unit > first + 1 and items[unit - 1].kind == 4 do unit = unit - 1 end
@@ -4856,36 +4863,78 @@ local function decide(items, P, shape, indent)
       local it = items[q]
       if q > first and it.gap > 0 then
         give = give + it.gap / 2
-        if q < unit then
-          widen = widen + it.gap / 2
-          if items[q - 1].kind <= 2 then cjk = cjk - 1 end
-        end
+        if q < unit then widen = widen + it.gap / 2 end
       end
       if it.kind == 4 then
-        if it.user or it.rigid then return nil end
+        if it.user or it.rigid and not P.balance then return nil end
         if q > first and q < core then
           -- a balanced half-width space, next to CJK text, keeps its width
-          local g = P.balance and (items[q - 1].kind <= 2 or items[q + 1].kind <= 2) and 0 or compressible_space(items,q)
+          local before, after = P.balance and items[q - 1].kind <= 2, P.balance and items[q + 1].kind <= 2
+          local g = (before or after) and 0 or compressible_space(items,q)
           give = give + g
-          if q < unit then widen = widen + g end
+          if q < unit then
+            widen = widen + g
+            pairs = pairs + (before and 1 or 0) + (after and 1 or 0)
+          end
         end
       elseif it.kind <= 2 then
-        if q < unit then cjk = cjk + 1 end
+        if q > first and q < unit and it.gap == 0 and items[q - 1].kind <= 2 then pairs = pairs + 1 end
         local after_mark = it.kind == 2 and q > first and items[q - 1].kind == 1 and not it.paired
         if P.cjk_compress ~= false and (it.spot or after_mark) and q < core and not (it.kind == 2 and q == start) then
           give = give + it.full / 2
         end
       end
     end
-    -- a Latin full stop may follow the closing mark; it has no full width
-    if m > core and items[m].kind <= 2 then give = give + items[m].full
-    elseif items[m].kind == 3 and (items[m].tail_hang or 0) > 0 then give = give + items[m].tail_hang + P.latin_add end
+    -- a Latin full stop may follow the closing mark; it has no full width. No mark hangs out of a table cell:
+    -- there a full-width one gives half like the others and a Latin one nothing.
+    if m > core and items[m].kind <= 2 then give = give + items[m].full / (P.table_cell and 2 or 1)
+    elseif not P.table_cell and items[m].kind == 3 and (items[m].tail_hang or 0) > 0 then give = give + items[m].tail_hang + P.latin_add end
     -- the gap between the unit and the next line is not set but still counts
     if m < n and items[m + 1].gap > 0 then give = give + items[m + 1].gap / 2 end
     if give <= 0 then return 0 end
     local u = 0
     for q = unit, m do u = u + items[q].gap + (q == m and items[q].kind <= 2 and items[q].full or items[q].nw) end
-    return math.min(give, u * give / (give + 2 * (widen + math.max(cjk, 0) * p / 128)))
+    return math.min(give, u * give / (give + 2 * (widen + pairs * (p + ex) / 128)))
+  end
+
+  -- Word thresholds: test/engines/logs/mixed-line-budget-*.lvt
+  -- Before mode 15, with explicit punctuation compression and any grid: a line with CJK text narrows by half of
+  -- each compressible mark, half of each CJK-Latin gap and the space above half the Latin average width.
+  -- With balanced widths a space gives a quarter of the grid increment only.
+  -- The unit sets the limit: a word with its preceding space, a CJK character after a space likewise,
+  -- half of the previous advance otherwise. A closing mark after the unit adds its full width. Returns nil where this is not the rule.
+  local function legacy_budget(first, j0, j, core, m)
+    local tc = items[core]
+    if not P.legacy_mixed or P.toc or not P.compress or j0 ~= j
+        or m ~= core and not (m == core + 1 and items[m].kind == 1)
+        or tc.code or tc.symbol or not (tc.kind == 0 and j == core or tc.kind == 3 and tc.glyphs and j == core)
+        or tc.kind == 3 and tc.gn == 1 and (legacy_dashes[tc.c] or tc.c == 62)
+        or not has_cjk(first, m) then return nil end
+    local give, unit, cap = half * spots(first, j), j, nil
+    while unit > first + 1 and items[unit - 1].kind == 4 do unit = unit - 1 end
+    for q = first + 1, core do
+      local it = items[q]
+      if it.kind == 4 and (it.user or it.rigid and not P.balance) then return nil end
+      give = give + it.gap / 2 + compressible_space(items, q)
+    end
+    if unit < j then
+      cap = 0
+      for q = unit, core do cap = cap + items[q].nw end
+    elseif tc.kind == 3 then
+      cap = tc.nw - ((tc.gn or 0) > 1 and (tc.head_w or 0) + P.latin_add or 0.3 * bp)
+    else
+      local prev = items[j - 1]
+      cap = j > first and prev.kind == 3 and prev.glyphs and ((prev.tail_w or 0) + P.latin_add + tc.gap) / 2 or half
+    end
+    if tc.kind == 3 and not P.table_cell and not (compat == 11 and tc.tail == 37) and (tc.tail_hang or 0) > 0 then
+      give = give + tc.tail_hang + P.latin_add
+    end
+    -- the unit includes the mark, which hangs out of a line but not out of a table cell
+    if m > core then
+      give = give + items[m].full / (P.table_cell and 2 or 1)
+      cap = cap + items[m].full
+    end
+    return math.min(give, cap)
   end
 
   -- ===== legal break points between item k and k+1, by TeX's rules =====
@@ -5206,7 +5255,7 @@ local function decide(items, P, shape, indent)
           while b > first and items[b - 1].kind == 4 do b = b - 1 end
           if b > first and items[b - 1].kind == 3 and items[b - 1].glyphs then j0 = b - 1 end
         end
-        local t = mixed_budget(first, j0, j, core, m)
+        local t = mixed_budget(first, j0, j, core, m) or legacy_budget(first, j0, j, core, m)
         if not t then
           t = unit_budget(first, j0, j, core, m, isfirst)
           t = t + space_shrink(first, j0, j, core, m, spots(first, j) + ((it.kind == 2 and core > j) and 1 or 0), t)
@@ -5221,6 +5270,16 @@ local function decide(items, P, shape, indent)
             local item=items[q]
             if q>first and item.gap>0 then need=need+(items[q-1].size+ex)/4-item.gap end
             if item.kind==3 and item.glyphs then need=need+item.gn*(ex/2-P.latin_add) end
+          end
+        end
+        -- Glyphs are drawn with the increment truncated to the device unit, but the limit applies to the exact width.
+        if P.grid and not P.balanced_fit and t > 0 and P.spacing == 0 and P.char_grid_extra > 0 then
+          local cell, inc = P.char_grid_extra, P.balance and P.char_grid_extra/2 or P.char_grid_extra
+          for q = first, core do
+            local x = items[q]
+            if q > first and x.gap > 0 and (P.balance or items[q-1].kind <= 2) then need = need + (items[q-1].size + cell)/4 - x.gap end
+            if x.kind == 3 and x.glyphs then need = need + x.gn*(inc - P.latin_add)
+            elseif x.kind == 4 and not x.user and not x.rigid then need = need + inc - P.space_add end
           end
         end
         if need <= t + (compat == 15 and tight_eps or eps) then
@@ -6181,9 +6240,6 @@ local function allocate_line(items, line, P, strut_h, strut_d, indent, isfirst, 
       for i, g in ipairs(it.glist) do
         local amount = (it.hangul and is_hangul(g.char) and is_cjk_font(g.font)) and (P.excess + (it.fb or 0)) or add
         amount = amount + (it.hangul_gaps and it.hangul_gaps[i] or 0)
-        if g==it.glist[#it.glist] and it.terminal_grid_drop then
-          amount=amount-it.terminal_grid_drop
-        end
         -- Keep the terminal boundary used by the trailing-node cleanup.
         -- An internal zero tracking kern has no layout action.
         local final = g == it.last
@@ -6260,7 +6316,7 @@ local function allocate_line(items, line, P, strut_h, strut_d, indent, isfirst, 
   local section_last = line.islast and P.section_end and not P.no_expand_shift_return
   local ragged = not P.distributed and ((line.ragged and not shift_return and not section_last)
     or (line.islast and not section_last) or P.align ~= "justify")
-  local pure_latin = P.justify and (P.nogrid or grid_latin_line(items,first,last,P) or P.legacy_spaces)
+  local pure_latin = P.justify and (P.mixed_rule or grid_latin_line(items,first,last,P) or P.legacy_spaces)
   for k = first, last do
     if items[k].kind <= 2 then pure_latin = false; break end
   end
@@ -6319,9 +6375,9 @@ local function allocate_line(items, line, P, strut_h, strut_d, indent, isfirst, 
     ragged = false
   end
 
-  -- older modes shrink spaces only on lines with no compressible punctuation (gap9; the no-grid phase set)
-  local older_shrink = (P.nogrid or pure_latin) and compat ~= 15 and P.cjk_compress ~= false and P.cjk_compress_given
-  if older_shrink then
+  -- On a grid older modes shrink spaces only on lines with no compressible punctuation.
+  local older_shrink = (P.mixed_rule or pure_latin) and compat ~= 15 and P.cjk_compress ~= false and P.cjk_compress_given
+  if older_shrink and not P.legacy_mixed then
     for k = first, last do
       if items[k].spot then older_shrink = false; break end
     end
@@ -6334,16 +6390,15 @@ local function allocate_line(items, line, P, strut_h, strut_d, indent, isfirst, 
     local lt = items[last]
     if over > 0 and not line.forced and not line.deep and not P.table_cell and not P.toc
       and lt.kind == 3 and (lt.tail_hang or 0) > 0 then
-      local room, spaces, first_space = 0, 0, nil
+      local room = 0
       for k = first, last do
         if items[k].spot and not (items[k].kind == 2 and k == start) then room = room + half end
         if k < last and items[k + 1].gap > 0 then room = room + items[k + 1].gap / 2 end
         if (compat == 15 or older_shrink) and P.justify and k > first and k < last then
           local g = compressible_space(items,k,pure_latin)
-          if g > 0 then spaces = spaces + g; first_space = first_space or items[k].nw end
+          room = room + g
         end
       end
-      if first_space then room = room + (pure_latin and spaces or math.min(spaces, mixed_space_limit * first_space)) end
       if over > room + eps or midword_tail(lt, P) then ascii_hang = lt.tail_hang + P.latin_add end
     end
   end
@@ -6368,7 +6423,7 @@ local function allocate_line(items, line, P, strut_h, strut_d, indent, isfirst, 
         if g > 0 then sp[#sp + 1] = { k, g }; cap = cap + g end
       end
       if cap > 0 then
-        local take = math.min(need, cap, (tab_shrink or pure_latin) and cap or mixed_space_limit * items[sp[1][1]].nw)
+        local take = math.min(need, cap)
         if take > 0 then
           for _, e in ipairs(sp) do delta[e[1]] = delta[e[1]] - e[2] * (take / cap) end
           need = need - take
@@ -6383,6 +6438,13 @@ local function allocate_line(items, line, P, strut_h, strut_d, indent, isfirst, 
       local lt = items[last]
       if P.toc then
         hang=0
+      elseif P.table_cell and P.justify and not ragged and not hasfil and P.cjk_compress ~= false
+          and not lt.symbol and not never_compressed[lt.c] then
+        -- Word thresholds: test/engines/logs/mixed-line-budget-cell-2010.lvt mixed-line-budget-cell-2013.lvt
+        -- In a table cell the mark first loses the blank half it needs, and the text before it stays in place.
+        local h = math.min(need, lt.full/2)
+        delta[last] = delta[last] - h
+        inline = need - h
       elseif P.nogrid and P.cjk_compress == false and not lt.symbol then
         -- with doNotCompress the closer keeps its full width; hanging it does not let earlier marks shrink
         local gap_room=0
@@ -7373,16 +7435,15 @@ end
 -- Extra width per Latin glyph and space on the grid, shared by our own lines and lines handed back to TeX.
 -- Only fonts set to snap to the grid get it. With "balance SBCS and DBCS characters" a glyph gets half an
 -- increment plus w:spacing, otherwise a whole one. When the paragraph follows the grid the half is rounded to
--- 1/6000 inch and the whole truncated. Spaces get the rounded half, or 0.25bp when the paragraph does not
--- follow the grid. Not rounded in table cells.
+-- 1/6000 inch and the whole truncated, for drawing only: line breaking adds the difference back. Spaces get
+-- the same, or 0.25bp when the paragraph does not follow the grid.
 local function latin_adds(inc, hsnap, nogrid)
   local pre = "l_docxlike_format_par_"
   local balance = getbool("g_docxlike_format_balance_bool") ~= false
   local okS, spacing = pcall(tex.getdimen, pre .. "char_spacing_dim")
   if not okS or not spacing then spacing = 0 end
   local ari = getbool(pre .. "adjust_right_bool") ~= false
-  local lsnap = getbool("l_docxlike_format_line_snap_bool")
-  local whole = (ari or lsnap) and hsnap and not nogrid and not M.cell
+  local whole = hsnap and not nogrid
   local half_inc = whole and devround(inc / 2) or inc / 2
   local full_inc = whole and devtrunc(inc) or inc
   local latin_add = (hsnap and (balance and half_inc or full_inc) or 0) + spacing
@@ -9419,7 +9480,8 @@ function note_spacing.outgoing(insertion)
   end
   return 0
 end
-function note_spacing.buildpage()
+function note_spacing.buildpage(context)
+  if context == "after_output" then note_spacing.drop_ends() end
   if not getbool("g__docxlike_note_installed_bool")
       or (M.compat or 15) < 15 and getbool("g__docxlike_cols_open_bool") then return end
   local index = token.create("footins").mode
@@ -9696,6 +9758,107 @@ local function tag_column_notes(head)
     end
   end
 end
+-- Word fills the page up to the first line at or after the reference where the paragraph may break, then
+-- gives the rest of the page to the note. A note that does not fit is split there and ends the page.
+-- TeX sees the note right after the reference line, so move it down to that break. An empty insertion after
+-- the break costs 10000 only if a note before it was split; the page then ends at the break.
+-- Tests: w-footnotes/footnote/reference-inside-paragraph
+function note_spacing.place_at_breaks(head, class)
+  local n = head
+  while n do
+    local following = n.next
+    if n.id == INS and n.subtype == class and not (node.getproperty(n) or {}).docxlike_note_end then
+      local line, breakable = n.next, true
+      while line and line.id ~= HLIST do
+        if line.id == PENALTY and line.penalty >= 10000 then breakable = false end
+        line = line.next
+      end
+      if line then
+        if breakable then
+          local ending = node.new(INS)
+          ending.subtype, ending.cost = class, 10000
+          node.setproperty(ending, {docxlike_note_end = true, docxlike_note_coordinated = true})
+          head = node.insert_before(head, line, ending)
+        else
+          -- Notes of the same line, and those of the lines passed, stay in order.
+          local target = line
+          while target.next and target.next.id ~= HLIST and target.next.id ~= PENALTY and target.next.id ~= GLUE do
+            target = target.next
+          end
+          head = node.remove(head, n)
+          n.next, n.prev = nil, nil
+          head = node.insert_after(head, target, n)
+          following = n
+        end
+      end
+    end
+    n = following
+  end
+  return head
+end
+-- Before mode 15 Word also gives up the lines that the separator and the notice would cover when it tries the
+-- reference on this page and its note does not fit. End the page at the last break above that area.
+-- Tests: w-footnotes/footnote/reference-near-page-bottom
+function note_spacing.retreat(head, class)
+  local goal, limit = tex.pagegoal, tex.pagegoal - tex.getskip(class).width
+  if (M.compat or 15) >= 15 or goal >= tex.vsize + 1 or goal < tex.vsize - 1 then return head end
+  local position, solid, best = 0, false, nil
+  -- Record the last legal break at or above the limit; stop at the first note.
+  local function scan(list, on_page)
+    for n in traverse(list) do
+      if n.id == INS then
+        if n.subtype == class then return n end
+      elseif n.id == PENALTY then
+        if solid and n.penalty < 10000 and position <= limit + 2 then best = {node = n, page = on_page} end
+        solid = solid and n.penalty < 10000
+      elseif n.id == GLUE then
+        if solid and position <= limit + 2 then best = {node = n, page = on_page} end
+        position, solid = position + n.width, false
+      elseif n.id == KERN then position = position + n.kern
+      elseif n.id == HLIST or n.id == VLIST or n.id == RULE then
+        position, solid = position + n.height + n.depth, true
+      end
+    end
+  end
+  local page = tex.lists.page_head
+  if type(page) == "number" then page = node.direct.tonode(page) end
+  if not page or scan(page, true) then return head end
+  local note = scan(head, false)
+  local first
+  for line in traverse_id(HLIST, note and note.list) do first = line; break end
+  if not first or not best or position > goal + 2 or position + goal - limit + first.height + first.depth <= goal + 2 then
+    return head
+  end
+  local ending = node.new(PENALTY)
+  ending.penalty = -10000
+  if not best.page then return node.insert_before(head, best.node, ending) end
+  local before = best.node.prev
+  if not before then node.free(ending); return head end
+  before.next, best.node.prev = nil, nil
+  local packed = node.vpack(node.copy_list(page))
+  tex.lists.page_head = page
+  tex.pagetotal, tex.pagedepth = packed.height + packed.depth, 0
+  node.flush_node(packed)
+  ending.next, best.node.prev = best.node, ending
+  return append_list(ending, head)
+end
+-- The page may have ended before such an insertion for another reason; on the next page it would only
+-- reserve the separator.
+function note_spacing.drop_ends()
+  local head = tex.lists.contrib_head
+  if type(head) == "number" then head = node.direct.tonode(head) end
+  local n, changed = head, false
+  while n and n.id ~= HLIST and n.id ~= VLIST do
+    local following = n.next
+    if n.id == INS and (node.getproperty(n) or {}).docxlike_note_end then
+      head = node.remove(head, n)
+      node.free(n)
+      changed = true
+    end
+    n = following
+  end
+  if changed then tex.lists.contrib_head = head end
+end
 local function coordinate_notes(head)
   if tex.nest.ptr == 0 and getbool("g__docxlike_note_installed_bool") and getbool("g__docxlike_cols_open_bool") then
     tag_column_notes(head)
@@ -9737,12 +9900,6 @@ local function coordinate_notes(head)
   end
   local reference, seen_references = nil, 0
   local split_reference
-  -- older modes move just the note only for a paragraph with one note and no kept-together lines, and a note
-  -- not kept together (restart-page-11); otherwise Word takes the reference line along (two-note, long-note)
-  local lone_note = incoming_notes == 1 and tex.interlinepenalty < 10000
-  for line in traverse_id(HLIST, head) do
-    if (node.getproperty(line) or {}).docxlike_para_together then lone_note = false; break end
-  end
   local n = head
   while n do
     local next_node = n.next
@@ -9775,13 +9932,6 @@ local function coordinate_notes(head)
         elseif not kept_note and not oversized_note and n.height > full - separator then
           split_reference = reference
         end
-      end
-      if (M.compat or 15) < 15 and lone_note and not kept_note then
-        -- older modes keep the reference on the page and move a note whose first line does not fit to the
-        -- next page (probe restart-page-11): a breakpoint above the first line lets \vsplit hold all of it
-        local top = node.new(PENALTY)
-        top.penalty = 0
-        n.list = node.insert_before(n.list, n.list, top)
       end
       local oversized_first = oversized_note and note_paragraphs[1] and note_paragraphs[1].oversized
       local paragraph_story = #note_paragraphs > 1 and n.height > full - separator
@@ -9900,6 +10050,10 @@ local function coordinate_notes(head)
       seen_references = seen_references + 1
     end
     n = next_node
+  end
+  if seen_references > 0 and tex.interlinepenalty < 10000 then
+    head = note_spacing.place_at_breaks(head, footnote_class)
+    head = note_spacing.retreat(head, footnote_class)
   end
   return head
 end
@@ -10670,6 +10824,14 @@ end
 
 -- turn explicit zero-width spaces into break points before shaping, or the font replaces them
 local cluster_serial = 0
+-- Unicode grapheme rules leave some spacing vowels and tone marks of Myanmar outside
+-- the cluster. Word never starts a line with them.
+-- Cluster members: test/engines/logs/myanmar-cluster.lvt
+local myanmar_mark = {}
+for _,range in ipairs({{0x102B,0x102C},{0x1038,0x1038},{0x1062,0x1064},{0x1067,0x106D},{0x1083,0x1083},
+    {0x1087,0x108C},{0x108F,0x108F},{0x109A,0x109C},{0xAA7B,0xAA7B},{0xAA7D,0xAA7D}}) do
+  for c = range[1],range[2] do myanmar_mark[c] = true end
+end
 -- The grapheme state machine has no memory beyond its state name.
 local cluster_steps = {}
 local function cluster_step(c, state)
@@ -10678,6 +10840,7 @@ local function cluster_step(c, state)
   local step = steps[c]
   if not step then
     local fresh, following = M.graphemes.read_codepoint(c, state)
+    if state and myanmar_mark[c] then fresh = false end
     step = {fresh, following}; steps[c] = step
   end
   return step[1], step[2]

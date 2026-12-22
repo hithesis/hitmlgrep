@@ -1,6 +1,6 @@
 %% Generated from hitmlgrep.dtx. Edit the .dtx file and run luatex hitmlgrep.ins.
 \NeedsTeXFormat{LaTeX2e}
-\ProvidesExplClass{hitmlgrep}{2026-12-22}{2026.12.22}{哈尔滨工业大学研究生《机器学习理论与算法》课程实验报告 LaTeX 模板}
+\ProvidesExplClass{hitmlgrep}{2026-12-23}{2026.12.23}{哈尔滨工业大学研究生《机器学习理论与算法》课程实验报告 LaTeX 模板}
 
 \RequirePackage{iftex,fix-cm,etoolbox}
 \sys_if_engine_luatex:F {\RequireXeTeX}
@@ -229,7 +229,7 @@
           spacing={before=1~line,after=0.8~line},
           pagination={keep-with-next=true,keep-lines-together=true}}},
       Heading2 = {based-on=Heading1,
-        font={size=15bp,font-style=regular},
+        font={size=15bp},
         paragraph={spacing={before=0.5~line,after=0.5~line}}},
       Heading3 = {based-on=Heading2,font={size=14bp}},
       Table = {based-on=Normal,font={size=wuhao},
